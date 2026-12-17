@@ -17,7 +17,9 @@ import (
 	"github.com/joho/godotenv"
 	"github.com/qhato/recommendations-service/internal/config"
 	"github.com/qhato/recommendations-service/internal/gorse"
+	"github.com/qhato/recommendations-service/internal/idempotency"
 	"github.com/qhato/recommendations-service/internal/ingest"
+	"github.com/qhato/recommendations-service/internal/middleware"
 )
 
 func main() {
@@ -31,9 +33,44 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	var idempotencyStore idempotency.Store
+	if cfg.IdempotencyEnabled {
+		store, err := idempotency.NewRedisStore(
+			cfg.IdempotencyRedisURL,
+			time.Duration(cfg.IdempotencyTTLHours)*time.Hour,
+			cfg.IdempotencyKeyPrefix,
+		)
+		if err != nil {
+			log.Printf("idempotency disabled due to invalid redis config: %v", err)
+		} else {
+			idempotencyStore = store
+			log.Printf("idempotency enabled with redis store")
+		}
+	}
+
 	if cfg.KafkaEnabled && cfg.GorseEnabled {
-		h := ingest.NewHandler(gorseClient, cfg.TenantNamespaceEnable)
-		consumer := ingest.NewConsumer(cfg.KafkaBrokers, cfg.KafkaGroupID, cfg.TopicList(), h)
+		dlq := ingest.NewDLQPublisher(cfg.KafkaBrokers, cfg.KafkaTopicDLQ)
+		if dlq != nil {
+			defer dlq.Close()
+		}
+
+		h := ingest.NewHandler(
+			gorseClient,
+			cfg.TenantNamespaceEnable,
+			idempotencyStore,
+			cfg.IdempotencySkipIfNoEvent,
+			cfg.ContractRequireEventID,
+			cfg.ContractRequireEventVersion,
+		)
+		consumer := ingest.NewConsumer(
+			cfg.KafkaBrokers,
+			cfg.KafkaGroupID,
+			cfg.TopicList(),
+			h,
+			dlq,
+			cfg.KafkaConsumerMaxAttempts,
+			time.Duration(cfg.KafkaConsumerRetryBaseMS)*time.Millisecond,
+		)
 		go func() {
 			if err := consumer.Start(ctx); err != nil && err != context.Canceled {
 				log.Printf("kafka consumer stopped with error: %v", err)
@@ -64,6 +101,14 @@ func main() {
 			"checks": fiber.Map{
 				"kafkaEnabled": cfg.KafkaEnabled,
 				"gorseEnabled": cfg.GorseEnabled,
+				"idempotency": fiber.Map{
+					"enabled": cfg.IdempotencyEnabled && idempotencyStore != nil,
+				},
+				"contract": fiber.Map{
+					"requireEventId":      cfg.ContractRequireEventID,
+					"requireEventVersion": cfg.ContractRequireEventVersion,
+				},
+				"dlqTopic": cfg.KafkaTopicDLQ,
 			},
 		}
 
@@ -88,10 +133,25 @@ func main() {
 	base.Get("/health", health)
 	api := base.Group(cfg.APIBasePath)
 
+	// Protege los endpoints privados con JWT. Si JWT_ENABLED está activo pero no se
+	// configuró JWT_SECRET, se aborta el arranque para no exponer datos sin auth.
+	if cfg.JWTEnabled {
+		if strings.TrimSpace(cfg.JWTSecretKey) == "" {
+			log.Fatal("JWT_ENABLED=true but JWT_SECRET is empty; refusing to start with unprotected endpoints")
+		}
+		api.Use(middleware.NewJWTMiddleware(cfg.JWTSecretKey))
+		log.Printf("JWT authentication enabled for %s%s", cfg.ContextPath, cfg.APIBasePath)
+	} else {
+		log.Printf("⚠️  JWT authentication DISABLED; private endpoints are unprotected")
+	}
+
 	api.Get("/users/:userId/home", func(c *fiber.Ctx) error {
 		userID := strings.TrimSpace(c.Params("userId"))
 		if userID == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "userId is required"})
+		}
+		if claims, ok := middleware.GetClaims(c); ok && !claims.CanActOnUser(userID) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "cannot access recommendations for another user"})
 		}
 		tenantCode := strings.TrimSpace(c.Query("tenantCode"))
 
@@ -138,6 +198,9 @@ func main() {
 		}
 		if strings.TrimSpace(req.UserID) == "" || strings.TrimSpace(req.ItemID) == "" {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "userId and itemId are required"})
+		}
+		if claims, ok := middleware.GetClaims(c); ok && !claims.CanActOnUser(req.UserID) {
+			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "cannot submit feedback on behalf of another user"})
 		}
 		feedbackType := strings.TrimSpace(req.FeedbackType)
 		if feedbackType == "" {
